@@ -3,8 +3,8 @@
 
 use aud_ui::theme::{ALERT, TEXT, TEXT_DIM, TEXT_FAINT};
 use egui::{
-    Area, Button, Color32, ComboBox, Context, Grid, Id, Key, Order, Rect, Response, RichText,
-    Sense, TextEdit, Ui, vec2,
+    Area, Button, Color32, ComboBox, Context, Grid, Id, Key, Rect, Response, RichText, Sense,
+    TextEdit, Ui, vec2,
 };
 
 use crate::analysis::bus::{SourceReading, SourceState};
@@ -14,7 +14,7 @@ use crate::layout::Module;
 use crate::sources::{MAX_BUSES, SourceList};
 use crate::style::SOURCE_COLORS;
 use crate::view::colormap::{Colors, rgb};
-use crate::view::menu::{frame, should_close};
+use crate::view::menu::{popup, should_close};
 use crate::view::plot::Header;
 
 /// Width of the panel's name field in logical pixels.
@@ -129,42 +129,35 @@ pub fn sources_panel(
     (colors, input_color): (&Colors, Color32),
 ) -> bool {
     let id = Id::new("sources-panel");
-    let response = Area::new(id)
-        .order(Order::Foreground)
-        .fixed_pos(button.left_bottom() + vec2(-420.0, 8.0))
-        .constrain(true)
-        .show(context, |ui| {
-            frame(colors.accent).show(ui, |ui| {
-                ui.set_max_width(640.0);
-                ui.label(RichText::new("SOURCES").size(12.0).color(colors.accent));
-                ui.label(
-                    RichText::new(
-                        "Buses from O-AUD-TX, measured next to the input and shown in every \
-                         view, overlaid in their colors. Hide a signal in a view under SIGNALS \
-                         in its settings; a dot here shows or hides a bus on the spectrum. \
-                         Buses are not time-aligned with the input.",
-                    )
-                    .size(10.0)
-                    .color(TEXT_DIM),
-                );
-                ui.add_space(8.0);
-                source_grid(ui, id, list, data, input_color);
-                ui.add_space(8.0);
-                add_row(ui, id, (list, draft), &data.live_buses, colors);
-                ui.add_space(8.0);
-                ui.checkbox(
-                    &mut list.match_level,
-                    RichText::new("Match each spectrum curve's level to the first (by loudness)")
-                        .color(TEXT),
-                );
-                ui.checkbox(
-                    &mut list.masking,
-                    RichText::new("Shade frequencies where two curves are within 6 dB").color(TEXT),
-                );
-            });
-        })
-        .response;
-    !should_close(context, response.rect, Some(button))
+    let area = Area::new(id).fixed_pos(button.left_bottom() + vec2(-420.0, 8.0));
+    let rect = popup(context, area, colors.accent, 640.0, |ui| {
+        ui.label(RichText::new("SOURCES").size(12.0).color(colors.accent));
+        ui.label(
+            RichText::new(
+                "Buses from O-AUD-TX, measured next to the input and shown in every \
+                 view, overlaid in their colors. Hide a signal in a view under SIGNALS \
+                 in its settings; a dot here shows or hides a bus on the spectrum. \
+                 Buses are not time-aligned with the input.",
+            )
+            .size(10.0)
+            .color(TEXT_DIM),
+        );
+        ui.add_space(8.0);
+        source_grid(ui, id, list, data, input_color);
+        ui.add_space(8.0);
+        add_row(ui, id, (list, draft), &data.live_buses, colors);
+        ui.add_space(8.0);
+        ui.checkbox(
+            &mut list.match_level,
+            RichText::new("Match each spectrum curve's level to the first (by loudness)")
+                .color(TEXT),
+        );
+        ui.checkbox(
+            &mut list.masking,
+            RichText::new("Shade frequencies where two curves are within 6 dB").color(TEXT),
+        );
+    });
+    !should_close(context, rect, Some(button))
 }
 
 fn source_grid(ui: &mut Ui, id: Id, list: &mut SourceList, data: &Published, input: Color32) {

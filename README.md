@@ -339,10 +339,11 @@ without dropouts. See [Audio bus design](docs/audio-bus.md).
 
 **O-AUD-A** (VST3, CLAP and a standalone application) is an audio analyzer. Insert it
 anywhere; it passes the audio through unchanged and reports no latency. Resize the
-editor from its lower right corner. **FULL SCREEN** (or F11) takes the plugin window
-full screen on Windows, without its frame; **RESTORE** or Esc brings it back. Hosts
-cannot resize NIH-plug editors from their own window frame, so these are the ways to
-change its size.
+editor from its lower right corner or, in hosts that support it, by the window's frame.
+Its layout adapts down to 480 × 360 pixels: in a narrow window the overview's views wrap
+and scroll, the tabs become a list, and some buttons move into **MENU**. **FULL SCREEN**
+(or F11) takes the plugin window full screen on Windows, without its frame; **RESTORE**
+or Esc brings it back.
 
 ![O-AUD-A overview with the spectral view, stereo imager, spectrum, oscilloscope and loudness meter](docs/o-aud-a/overview.png)
 

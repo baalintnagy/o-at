@@ -80,6 +80,7 @@ use std::time::Duration;
 use super::context::{WrapperGuiContext, WrapperInitContext, WrapperProcessContext};
 use super::descriptor::PluginDescriptor;
 use super::util::ClapPtr;
+use crate::editor::{constrain_physical_size, set_physical_size};
 use crate::event_loop::{BackgroundThread, EventLoop, MainThreadExecutor, TASK_QUEUE_CAPACITY};
 use crate::midi::MidiResult;
 use crate::prelude::{
@@ -2711,26 +2712,57 @@ impl<P: ClapPlugin> Wrapper<P> {
         true
     }
 
-    unsafe extern "C" fn ext_gui_can_resize(_plugin: *const clap_plugin) -> bool {
-        // TODO: Implement Host->Plugin GUI resizing
-        false
+    unsafe extern "C" fn ext_gui_can_resize(plugin: *const clap_plugin) -> bool {
+        check_null_ptr!(false, plugin, (*plugin).plugin_data);
+        let wrapper = &*((*plugin).plugin_data as *const Self);
+
+        // O-AT patch: the editor decides
+        let editor = wrapper.editor.borrow();
+        editor
+            .as_ref()
+            .is_some_and(|editor| editor.lock().can_resize())
     }
 
     unsafe extern "C" fn ext_gui_get_resize_hints(
-        _plugin: *const clap_plugin,
-        _hints: *mut clap_gui_resize_hints,
+        plugin: *const clap_plugin,
+        hints: *mut clap_gui_resize_hints,
     ) -> bool {
-        // TODO: Implement Host->Plugin GUI resizing
-        false
+        check_null_ptr!(false, plugin, (*plugin).plugin_data, hints);
+
+        // O-AT patch: resizable editors resize freely in both directions
+        if !Self::ext_gui_can_resize(plugin) {
+            return false;
+        }
+        *hints = clap_gui_resize_hints {
+            can_resize_horizontally: true,
+            can_resize_vertically: true,
+            preserve_aspect_ratio: false,
+            aspect_ratio_width: 1,
+            aspect_ratio_height: 1,
+        };
+
+        true
     }
 
     unsafe extern "C" fn ext_gui_adjust_size(
-        _plugin: *const clap_plugin,
-        _width: *mut u32,
-        _height: *mut u32,
+        plugin: *const clap_plugin,
+        width: *mut u32,
+        height: *mut u32,
     ) -> bool {
-        // TODO: Implement Host->Plugin GUI resizing
-        false
+        check_null_ptr!(false, plugin, (*plugin).plugin_data, width, height);
+        let wrapper = &*((*plugin).plugin_data as *const Self);
+
+        // O-AT patch: resizable editors limit the size
+        if !Self::ext_gui_can_resize(plugin) {
+            return false;
+        }
+        (*width, *height) = constrain_physical_size(
+            &**wrapper.editor.borrow().as_ref().unwrap().lock(),
+            (*width, *height),
+            wrapper.editor_scaling_factor.load(Ordering::Relaxed),
+        );
+
+        true
     }
 
     unsafe extern "C" fn ext_gui_set_size(
@@ -2738,7 +2770,6 @@ impl<P: ClapPlugin> Wrapper<P> {
         width: u32,
         height: u32,
     ) -> bool {
-        // TODO: Implement Host->Plugin GUI resizing
         // TODO: The host will also call this if an asynchronous (on Linux) resize request fails
         check_null_ptr!(false, plugin, (*plugin).plugin_data);
         let wrapper = &*((*plugin).plugin_data as *const Self);
@@ -2751,7 +2782,13 @@ impl<P: ClapPlugin> Wrapper<P> {
             (unscaled_height as f32 * scaling_factor).round() as u32,
         );
 
-        width == editor_width && height == editor_height
+        // O-AT patch: resizable editors follow the host
+        (width == editor_width && height == editor_height)
+            || set_physical_size(
+                &**wrapper.editor.borrow().as_ref().unwrap().lock(),
+                (width, height),
+                scaling_factor,
+            )
     }
 
     unsafe extern "C" fn ext_gui_set_parent(

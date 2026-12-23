@@ -13,6 +13,7 @@ use std::thread;
 use super::backend::Backend;
 use super::config::WrapperConfig;
 use super::context::{WrapperGuiContext, WrapperInitContext, WrapperProcessContext};
+use crate::editor::set_physical_size;
 use crate::event_loop::{EventLoop, MainThreadExecutor, OsEventLoop};
 use crate::prelude::{
     AsyncExecutor, AudioIOLayout, BufferConfig, Editor, ParamFlags, ParamPtr, Params,
@@ -118,6 +119,9 @@ struct WrapperWindowHandler {
     /// gets dropped.
     _editor_handle: Box<dyn Any>,
 
+    /// O-AT patch: the editor, to pass on the window's size.
+    editor: Arc<Mutex<Box<dyn Editor>>>,
+
     /// This is used to communicate with the wrapper from the audio thread and from within the
     /// baseview window handler on the GUI thread.
     gui_task_receiver: channel::Receiver<GuiTask>,
@@ -146,7 +150,17 @@ impl WindowHandler for WrapperWindowHandler {
         }
     }
 
-    fn on_event(&mut self, _window: &mut Window, _event: baseview::Event) -> EventStatus {
+    fn on_event(&mut self, _window: &mut Window, event: baseview::Event) -> EventStatus {
+        // O-AT patch: resizable editors follow the window
+        if let baseview::Event::Window(baseview::WindowEvent::Resized(info)) = event {
+            let size = info.physical_size();
+            set_physical_size(
+                &**self.editor.lock(),
+                (size.width, size.height),
+                info.scale() as f32,
+            );
+        }
+
         EventStatus::Ignored
     }
 }
@@ -369,6 +383,7 @@ impl<P: Plugin, B: Backend<P>> Wrapper<P, B> {
 
                         WrapperWindowHandler {
                             _editor_handle: editor_handle,
+                            editor,
                             gui_task_receiver,
                         }
                     },

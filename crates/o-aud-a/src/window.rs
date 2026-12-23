@@ -1,16 +1,18 @@
-//! The editor window: an egui window inside the host's that the analyzer resizes itself,
-//! by its resize corner and FULL SCREEN.
+//! The editor window: an egui window inside the host's that the host resizes by its own
+//! window frame, and the analyzer by its resize corner and FULL SCREEN.
 //!
-//! This follows `nih_plug_egui`'s editor, which keeps its resize request private. Hosts
-//! cannot resize NIH-plug editors from their side at the pinned revision (the wrappers
-//! answer `can_resize` with false), so every size change starts here.
+//! This follows `nih_plug_egui`'s editor, which keeps its resize request private and has
+//! no way to follow the host. Hosts resize the editor through `Editor::set_size`, which
+//! the vendored `nih_plug` adds. Both directions end in the next frame, on the thread
+//! that owns the window: a size requested here is applied once the host accepts it, and a
+//! size set by the host always wins.
 //!
 //! FULL SCREEN takes over the host's plugin window: it removes the window's frame, covers
 //! the monitor and sizes the editor to match. RESTORE puts frame, place and size back.
 //! This works on Windows; elsewhere the button does nothing.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use baseview::gl::GlConfig;
@@ -43,7 +45,14 @@ struct FullScreen {
 #[derive(Debug)]
 pub struct WindowState {
     size: Mutex<(u32, u32)>,
+    /// A size to ask the host for.
     requested: Mutex<Option<(u32, u32)>>,
+    /// A size the host set, to apply with the next frame.
+    set_by_host: Mutex<Option<(u32, u32)>>,
+    /// The bits of the size of a logical pixel in the units the host uses, as `f32`: 1,
+    /// or the display's scale when the host never announced one and so sees physical
+    /// pixels.
+    host_units: AtomicU32,
     full: Mutex<Option<FullScreen>>,
     /// A full-screen change to make on the GUI thread: `true` enters, `false` leaves.
     pending: Mutex<Option<bool>>,
@@ -57,11 +66,21 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// `size` times `factor`, rounded to whole pixels.
+fn scaled((width, height): (u32, u32), factor: f32) -> (u32, u32) {
+    (
+        (width as f32 * factor).round() as u32,
+        (height as f32 * factor).round() as u32,
+    )
+}
+
 impl WindowState {
     pub fn new(size: (u32, u32), min_size: (u32, u32)) -> Arc<Self> {
         Arc::new(Self {
             size: Mutex::new(size),
             requested: Mutex::new(None),
+            set_by_host: Mutex::new(None),
+            host_units: AtomicU32::new(1.0_f32.to_bits()),
             full: Mutex::new(None),
             pending: Mutex::new(None),
             min_size,
@@ -70,9 +89,18 @@ impl WindowState {
         })
     }
 
-    /// The current logical size, or the requested one while a request is pending.
+    /// The current logical size, or the coming one while a change is pending.
     pub fn size(&self) -> (u32, u32) {
-        lock(&self.requested).unwrap_or_else(|| *lock(&self.size))
+        let requested = *lock(&self.requested);
+        let set_by_host = *lock(&self.set_by_host);
+        requested
+            .or(set_by_host)
+            .unwrap_or_else(|| *lock(&self.size))
+    }
+
+    /// `size`, or the minimum where it is smaller.
+    fn at_least_minimum(&self, (width, height): (u32, u32)) -> (u32, u32) {
+        (width.max(self.min_size.0), height.max(self.min_size.1))
     }
 
     pub fn is_open(&self) -> bool {
@@ -80,11 +108,61 @@ impl WindowState {
     }
 
     /// Asks for a new logical size, at least the minimum size.
-    pub fn request(&self, (width, height): (u32, u32)) {
-        let size = (width.max(self.min_size.0), height.max(self.min_size.1));
-        if size != *lock(&self.size) {
+    pub fn request(&self, size: (u32, u32)) {
+        let size = self.at_least_minimum(size);
+        if size != self.size() {
             *lock(&self.requested) = Some(size);
         }
+    }
+
+    /// Follows a logical size the host set, which replaces a pending request. Hosts call
+    /// this while a request or full screen is under way, so it only stores the size.
+    fn follow_host(&self, size: (u32, u32)) {
+        let size = self.at_least_minimum(size);
+        *lock(&self.requested) = None;
+        if self.is_open() {
+            *lock(&self.set_by_host) = Some(size);
+        } else {
+            *lock(&self.size) = size;
+        }
+    }
+
+    /// Makes the pending size changes, asking the host for a requested one with
+    /// `ask_host`. Returns the new logical size if it changed.
+    fn apply_size(&self, ask_host: impl FnOnce() -> bool) -> Option<(u32, u32)> {
+        // The host asks the editor for its size while handling the request, so the request
+        // stays pending until it returns, unless the host sets another size meanwhile.
+        let accepted = lock(&self.requested).is_some() && ask_host();
+        let requested = lock(&self.requested).take().filter(|_| accepted);
+        let set_by_host = lock(&self.set_by_host).take();
+        let new_size = set_by_host.or(requested)?;
+        let mut size = lock(&self.size);
+        if *size == new_size {
+            return None;
+        }
+        *size = new_size;
+        Some(new_size)
+    }
+
+    fn host_units(&self) -> f32 {
+        f32::from_bits(self.host_units.load(Ordering::Relaxed))
+    }
+
+    /// Sets the size of a logical pixel in the host's units. When it changed, the host
+    /// knows the editor by a wrong size, so this asks for the current one again.
+    fn set_host_units(&self, units: f32) {
+        if units > 0.0 && units != self.host_units() {
+            self.host_units.store(units.to_bits(), Ordering::Relaxed);
+            let size = self.size();
+            lock(&self.requested).get_or_insert(size);
+        }
+    }
+
+    /// Drops every pending change, when the editor opens or closes.
+    fn clear_pending(&self) {
+        *lock(&self.requested) = None;
+        *lock(&self.set_by_host) = None;
+        *lock(&self.pending) = None;
     }
 
     pub fn is_full_screen(&self) -> bool {
@@ -107,11 +185,11 @@ impl WindowState {
             return;
         };
         if enter && !self.is_full_screen() {
+            let previous = *lock(&self.size);
             let Some((host, (width, height))) = screen::enter(self.parent.load(Ordering::Relaxed))
             else {
                 return;
             };
-            let previous = *lock(&self.size);
             *lock(&self.full) = Some(FullScreen {
                 size: previous,
                 host,
@@ -167,6 +245,7 @@ mod screen {
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GA_ROOT, GWL_STYLE, GetAncestor, GetWindowLongPtrW, GetWindowRect, HWND_TOP, IsWindow,
         SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SetWindowLongPtrW, SetWindowPos, WS_CAPTION,
@@ -183,6 +262,14 @@ mod screen {
         style: isize,
         rect: (i32, i32, i32, i32),
         monitor: (i32, i32, i32, i32),
+    }
+
+    /// Physical pixels per logical pixel in the window `parent`, for hosts that do not
+    /// announce a scale. baseview finds it too, but never tells the editor about it.
+    pub fn scale(parent: usize) -> Option<f32> {
+        // SAFETY: The system checks the handle and returns 0 if it is not a window.
+        let dpi = unsafe { GetDpiForWindow(parent as HWND) };
+        (dpi > 0).then_some(dpi as f32 / 96.0)
     }
 
     /// Takes the top-level window around `parent` full screen. Returns what to restore
@@ -282,6 +369,11 @@ mod screen {
     #[derive(Debug)]
     pub struct Saved;
 
+    /// baseview reports the system's scale here.
+    pub fn scale(_parent: usize) -> Option<f32> {
+        None
+    }
+
     pub fn enter(_parent: usize) -> Option<(Saved, (i32, i32))> {
         None
     }
@@ -364,8 +456,7 @@ impl Drop for Handle {
             screen::leave(&full.host);
             *lock(&self.window.size) = full.size;
         }
-        *lock(&self.window.requested) = None;
-        *lock(&self.window.pending) = None;
+        self.window.clear_pending();
         self.window.open.store(false, Ordering::Release);
         self.window.parent.store(0, Ordering::Relaxed);
         self.handle.close();
@@ -383,8 +474,15 @@ impl Editor for EguiEditor {
             _ => 0,
         };
         self.window.parent.store(native, Ordering::Relaxed);
+        self.window.clear_pending();
         let (width, height) = *lock(&self.window.size);
-        let scale = *lock(&self.scale);
+        let announced_scale = *lock(&self.scale);
+        let scale = announced_scale.or_else(|| screen::scale(native));
+        // macOS hosts use logical pixels.
+        let physical_host = announced_scale.is_none() && !cfg!(target_os = "macos");
+        if physical_host && let Some(scale) = scale {
+            self.window.set_host_units(scale);
+        }
         let setup = Arc::clone(&self.setup);
         let draw = Arc::clone(&self.draw);
         let window = Arc::clone(&self.window);
@@ -415,21 +513,19 @@ impl Editor for EguiEditor {
             (),
             move |context, _queue, _state| setup(context),
             move |egui_context, queue, _state| {
-                window.apply_full_screen(egui_context.pixels_per_point());
-                let pending = *lock(&window.requested);
-                if let Some(size) = pending {
-                    // The host asks the editor for its size while handling the request,
-                    // so the request stays pending until it returns.
-                    let accepted = context.request_resize();
-                    *lock(&window.requested) = None;
-                    if accepted {
-                        queue.resize(PhySize::new(size.0, size.1));
-                        egui_context.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
-                            size.0 as f32,
-                            size.1 as f32,
-                        )));
-                        *lock(&window.size) = size;
-                    }
+                let pixels_per_point = egui_context
+                    .input(|input| input.viewport().native_pixels_per_point)
+                    .unwrap_or(1.0);
+                window.set_host_units(if physical_host { pixels_per_point } else { 1.0 });
+                window.apply_full_screen(pixels_per_point);
+                if let Some((width, height)) = window.apply_size(|| context.request_resize()) {
+                    let size = Vec2::new(width as f32, height as f32);
+                    let physical = size * pixels_per_point;
+                    queue.resize(PhySize::new(
+                        physical.x.round() as u32,
+                        physical.y.round() as u32,
+                    ));
+                    egui_context.send_viewport_cmd(ViewportCommand::InnerSize(size));
                 }
                 // Hosts may resize their window later, and add their frame back.
                 window.keep_covering();
@@ -445,7 +541,22 @@ impl Editor for EguiEditor {
     }
 
     fn size(&self) -> (u32, u32) {
-        self.window.size()
+        scaled(self.window.size(), self.window.host_units())
+    }
+
+    fn can_resize(&self) -> bool {
+        true
+    }
+
+    fn constrain_size(&self, size: (u32, u32)) -> (u32, u32) {
+        let units = self.window.host_units();
+        let size = self.window.at_least_minimum(scaled(size, units.recip()));
+        scaled(size, units)
+    }
+
+    fn set_size(&self, size: (u32, u32)) {
+        let units = self.window.host_units();
+        self.window.follow_host(scaled(size, units.recip()));
     }
 
     fn set_scale_factor(&self, factor: f32) -> bool {
@@ -466,9 +577,70 @@ impl Editor for EguiEditor {
 
 #[cfg(test)]
 mod tests {
-    use nih_plug::params::persist::PersistentField;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
-    use super::{StoredWindow, WindowState};
+    use nih_plug::params::persist::PersistentField;
+    use nih_plug::prelude::Editor;
+
+    use super::{EguiEditor, StoredWindow, WindowState};
+
+    /// An open window of 1 000 × 700 with a minimum of 480 × 360.
+    fn open_window() -> Arc<WindowState> {
+        let window = WindowState::new((1_000, 700), (480, 360));
+        window.open.store(true, Ordering::Release);
+        window
+    }
+
+    #[test]
+    fn requests_need_the_host_and_the_host_wins() {
+        let window = open_window();
+        window.request((1_100, 720));
+        assert_eq!(window.apply_size(|| false), None, "the host declined");
+        assert_eq!(window.size(), (1_000, 700));
+
+        window.request((1_100, 720));
+        assert_eq!(window.apply_size(|| true), Some((1_100, 720)));
+
+        window.request((1_200, 800));
+        let applied = window.apply_size(|| {
+            assert_eq!(window.size(), (1_200, 800), "the host asks for the size");
+            window.follow_host((1_150, 780));
+            true
+        });
+        assert_eq!(applied, Some((1_150, 780)), "the host chose another size");
+        assert_eq!(window.apply_size(|| panic!("nothing to ask")), None);
+    }
+
+    #[test]
+    fn hosts_resize_down_to_the_minimum() {
+        let window = open_window();
+        let editor = EguiEditor::new(Arc::clone(&window), "test", |_| {}, |_| {});
+        assert!(editor.can_resize());
+        assert_eq!(editor.constrain_size((479, 361)), (480, 361));
+        assert_eq!(editor.constrain_size((480, 359)), (480, 360));
+        editor.set_size((100, 900));
+        assert_eq!(editor.size(), (480, 900), "reported before the next frame");
+        let applied = window.apply_size(|| panic!("the host already knows"));
+        assert_eq!(applied, Some((480, 900)));
+        assert_eq!(window.map(|stored| stored.size), (480, 900), "persisted");
+    }
+
+    #[test]
+    fn hosts_without_a_scale_see_physical_pixels() {
+        let window = open_window();
+        let editor = EguiEditor::new(Arc::clone(&window), "test", |_| {}, |_| {});
+        window.set_host_units(1.5);
+        assert_eq!(editor.size(), (1_500, 1_050));
+        assert_eq!(
+            window.apply_size(|| true),
+            None,
+            "the host learns the size; the window keeps it"
+        );
+        assert_eq!(editor.constrain_size((300, 1_200)), (720, 1_200));
+        editor.set_size((1_200, 900));
+        assert_eq!(window.apply_size(|| false), Some((800, 600)));
+    }
 
     #[test]
     fn requests_respect_the_minimum_and_persist_the_restored_size() {

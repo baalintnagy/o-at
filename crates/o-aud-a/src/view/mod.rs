@@ -1,6 +1,7 @@
 //! The O-AUD-A editor: a header with the pages and the analyzer views.
 
 mod colormap;
+mod header;
 mod loudness;
 mod menu;
 mod oscilloscope;
@@ -14,16 +15,16 @@ mod surface;
 
 use std::mem;
 
-use aud_ui::theme::{ALERT, BORDER, PANEL, TEXT, TEXT_DIM, TEXT_FAINT, alpha, mono, stroke};
-use aud_ui::widgets::{button, pill, segmented, title};
+use aud_ui::theme::{BORDER, PANEL, TEXT_DIM, TEXT_FAINT, alpha, stroke};
 use egui::{Align2, CornerRadius, CursorIcon, Id, Key, Rect, Sense, StrokeKind, Ui, pos2, vec2};
 
 use crate::analysis::bus::SourceReading;
 use crate::analysis::{AnalysisShared, Published, SignalReading};
 use crate::layout::Module;
-use crate::settings::{AnalyzerSettings, Choice, Tab};
+use crate::settings::{AnalyzerSettings, Tab};
 use crate::sources::SourceList;
 use crate::view::colormap::{Colors, paint};
+use crate::view::header::Anchors;
 use crate::view::plot::set_colors;
 use crate::view::sources::{Trace, traces};
 use crate::window::WindowState;
@@ -32,16 +33,29 @@ use crate::window::WindowState;
 pub const VIEW_WIDTH: f32 = 1_180.0;
 pub const VIEW_HEIGHT: f32 = 760.0;
 /// Smallest logical editor size in pixels.
-pub const MIN_WIDTH: f32 = 960.0;
-pub const MIN_HEIGHT: f32 = 600.0;
+pub const MIN_WIDTH: f32 = 480.0;
+pub const MIN_HEIGHT: f32 = 360.0;
 
 const MARGIN: f32 = 16.0;
 const GAP: f32 = 12.0;
-const HEADER_HEIGHT: f32 = 52.0;
-const TAB_HEIGHT: f32 = 26.0;
-const TAB_WIDTH: f32 = 92.0;
+/// Panels narrower or lower than this draw their compact version.
+const COMPACT_WIDTH: f32 = 560.0;
+const COMPACT_HEIGHT: f32 = 300.0;
 /// Width of the settings button in a panel's header, in logical pixels.
 pub const SETTINGS_BUTTON_WIDTH: f32 = 26.0;
+
+/// An open popup; only one is open at a time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Popover {
+    Sources,
+    Theme,
+    /// The overview's VIEWS panel.
+    Views,
+    /// The header buttons a narrow window has no room for.
+    More,
+    /// A view's settings and colors.
+    View(menu::ViewMenu),
+}
 
 /// Editor state kept between frames.
 #[derive(Default)]
@@ -49,16 +63,11 @@ pub struct ViewState {
     /// The results being drawn; kept while frozen.
     data: Published,
     frozen: bool,
-    theme_open: bool,
-    /// Whether the overview's VIEWS panel is open.
-    views_open: bool,
-    sources_open: bool,
+    popover: Option<Popover>,
     /// The bus sources, as last read from the analyzer.
     sources: SourceList,
     /// A bus name being typed in the SOURCES panel.
     bus_draft: String,
-    /// The open view popup.
-    menu: Option<menu::ViewMenu>,
     /// The tab view popups open with: the one used last.
     menu_tab: menu::MenuTab,
     last_dropped: u64,
@@ -202,49 +211,20 @@ pub fn draw(
     let sources_before = shared.sources();
     state.sources.clone_from(&sources_before);
     let inner = rect.shrink2(vec2(MARGIN, 0.0));
-    let header = Rect::from_min_size(inner.min, vec2(inner.width(), HEADER_HEIGHT));
-    let [sources_button, theme_button, views_button] =
-        draw_header(ui, header, state, &mut settings, (&colors, window));
+    let anchors = header::draw(ui, inner, state, &mut settings, (&colors, window));
     let body = Rect::from_min_max(
-        pos2(
-            inner.left(),
-            inner.top() + HEADER_HEIGHT + TAB_HEIGHT + 10.0,
-        ),
+        pos2(inner.left(), inner.top() + header::HEADER_HEIGHT + 10.0),
         pos2(inner.right(), rect.bottom() - MARGIN),
     );
     let mut page = draw_page(ui, body, state, &mut settings, &colors);
-    let popover_open =
-        state.theme_open || state.views_open || state.sources_open || state.menu.is_some();
-    if state.sources_open {
-        let input_color = paint(settings.styles.spectrum.first);
-        state.sources_open = sources::sources_panel(
-            ui.ctx(),
-            sources_button,
-            (&mut state.sources, &mut state.bus_draft),
-            &state.data,
-            (&colors, input_color),
-        );
-    }
-    if state.theme_open {
-        state.theme_open = menu::theme_panel(ui.ctx(), theme_button, &mut settings, &colors);
-    }
-    if state.views_open {
-        state.views_open = settings.tab == Tab::Overview
-            && menu::views_panel(ui.ctx(), views_button, &mut settings.overview, &colors);
-    }
-    if let Some(open) = state.menu {
-        let (still_open, actions) = menu::view_menu(
-            ui.ctx(),
-            open,
-            &mut state.menu_tab,
-            (&mut settings, &mut state.sources),
-            &colors,
-        );
-        if !still_open {
-            state.menu = None;
-        }
-        page = page.or(actions);
-    }
+    let popover_open = state.popover.is_some();
+    page = page.or(draw_popover(
+        ui,
+        state,
+        &mut settings,
+        &anchors,
+        (&colors, window),
+    ));
     if state.sources != sources_before {
         shared.set_sources(state.sources.clone());
     }
@@ -265,6 +245,60 @@ pub fn draw(
     }
 }
 
+/// Draws the open popup, if any, and forgets it once it closes.
+fn draw_popover(
+    ui: &Ui,
+    state: &mut ViewState,
+    settings: &mut AnalyzerSettings,
+    anchors: &Anchors,
+    (colors, window): (&Colors, &WindowState),
+) -> Actions {
+    let context = ui.ctx();
+    let Some(open) = state.popover else {
+        return Actions::default();
+    };
+    let mut actions = Actions::default();
+    let still_open = match open {
+        Popover::Sources => sources::sources_panel(
+            context,
+            anchors.sources,
+            (&mut state.sources, &mut state.bus_draft),
+            &state.data,
+            (colors, paint(settings.styles.spectrum.first)),
+        ),
+        Popover::Theme => menu::theme_panel(context, anchors.theme, settings, colors),
+        Popover::Views => {
+            settings.tab == Tab::Overview
+                && menu::views_panel(context, anchors.views, &mut settings.overview, colors)
+        }
+        Popover::More => {
+            let buses = state.sources.buses.len();
+            let (still_open, chosen) =
+                menu::more_panel(context, anchors.more, buses, (colors, window));
+            if chosen.is_some() {
+                state.popover = chosen;
+                return actions;
+            }
+            still_open
+        }
+        Popover::View(view) => {
+            let (still_open, asked) = menu::view_menu(
+                context,
+                view,
+                &mut state.menu_tab,
+                (settings, &mut state.sources),
+                colors,
+            );
+            actions = asked;
+            still_open
+        }
+    };
+    if !still_open {
+        state.popover = None;
+    }
+    actions
+}
+
 /// Resets requested by the user.
 #[derive(Clone, Copy, Debug, Default)]
 struct Actions {
@@ -280,174 +314,6 @@ impl Actions {
             reset_peaks: self.reset_peaks || other.reset_peaks,
         }
     }
-}
-
-/// Draws the header and the page tabs; returns the SOURCES, THEME and VIEWS buttons'
-/// rectangles.
-fn draw_header(
-    ui: &mut Ui,
-    rect: Rect,
-    state: &mut ViewState,
-    settings: &mut AnalyzerSettings,
-    (colors, window): (&Colors, &WindowState),
-) -> [Rect; 3] {
-    title(ui, rect, "O-AUD-A", "Audio Analyzer", colors.accent);
-    let centre_y = rect.center().y;
-    let full = Rect::from_min_size(pos2(rect.right() - 96.0, centre_y - 11.0), vec2(96.0, 22.0));
-    let full_screen = window.is_full_screen();
-    if button(
-        ui,
-        Id::new("full-screen"),
-        full,
-        if full_screen {
-            "RESTORE"
-        } else {
-            "FULL SCREEN"
-        },
-        colors.accent,
-        full_screen,
-    )
-    .on_hover_text(if window.can_full_screen() {
-        "Fill the screen with the analyzer (F11); Esc or RESTORE returns"
-    } else {
-        "Full screen is not available on this platform"
-    })
-    .clicked()
-    {
-        window.toggle_full_screen();
-    }
-    let freeze = Rect::from_min_size(pos2(full.left() - 84.0, centre_y - 11.0), vec2(76.0, 22.0));
-    if button(
-        ui,
-        Id::new("freeze"),
-        freeze,
-        "FREEZE",
-        colors.accent,
-        state.frozen,
-    )
-    .on_hover_text("Hold the display; analysis continues")
-    .clicked()
-    {
-        state.frozen = !state.frozen;
-    }
-    let theme_button = Rect::from_min_size(
-        pos2(freeze.left() - 84.0, centre_y - 11.0),
-        vec2(76.0, 22.0),
-    );
-    if button(
-        ui,
-        Id::new("theme"),
-        theme_button,
-        "THEME",
-        colors.accent,
-        state.theme_open,
-    )
-    .on_hover_text("Colors of the controls and of every diagram's background and grid")
-    .clicked()
-    {
-        state.theme_open = !state.theme_open;
-        state.views_open = false;
-        state.sources_open = false;
-        state.menu = None;
-    }
-    let sources_button = Rect::from_min_size(
-        pos2(theme_button.left() - 92.0, centre_y - 11.0),
-        vec2(84.0, 22.0),
-    );
-    let label = match state.sources.buses.len() {
-        0 => String::from("SOURCES"),
-        count => format!("SOURCES {count}"),
-    };
-    if button(
-        ui,
-        Id::new("sources"),
-        sources_button,
-        &label,
-        colors.accent,
-        state.sources_open,
-    )
-    .on_hover_text("Analyze buses from O-AUD-TX next to the input")
-    .clicked()
-    {
-        state.sources_open = !state.sources_open;
-        state.theme_open = false;
-        state.views_open = false;
-        state.menu = None;
-    }
-    let data = &state.data.input;
-    let (status, color, lit) = if data.sample_rate == 0 {
-        ("INACTIVE", TEXT_FAINT, false)
-    } else if state.overload_s > 0.0 {
-        ("OVERLOAD", ALERT, true)
-    } else if state.frozen {
-        ("FROZEN", TEXT, true)
-    } else if data.stereo.mid_db.max(data.stereo.side_db) > -90.0 {
-        ("ANALYZING", colors.accent, true)
-    } else {
-        ("NO SIGNAL", TEXT_DIM, false)
-    };
-    let status_rect = Rect::from_min_size(
-        pos2(sources_button.left() - 104.0, centre_y - 9.0),
-        vec2(92.0, 18.0),
-    );
-    pill(ui, status_rect, status, color, lit);
-    if data.sample_rate > 0 {
-        let channels = if data.channels == 1 { "mono" } else { "stereo" };
-        ui.painter().text(
-            pos2(status_rect.left() - 12.0, centre_y),
-            Align2::RIGHT_CENTER,
-            format!("{:.1} kHz · {channels}", data.sample_rate as f32 / 1_000.0),
-            mono(11.0),
-            TEXT_DIM,
-        );
-    }
-
-    let tabs = Rect::from_min_size(
-        pos2(rect.left(), rect.bottom()),
-        vec2(TAB_WIDTH * Tab::ALL.len() as f32, TAB_HEIGHT),
-    );
-    if let Some(index) = segmented(
-        ui,
-        "o-aud-a-tab",
-        tabs,
-        Tab::LABELS,
-        settings.tab.index(),
-        colors.accent,
-    ) {
-        settings.tab = Tab::from_index(index);
-    }
-    // The overview's VIEWS button at the right end of the tab row.
-    let views_button = Rect::from_min_size(
-        pos2(rect.right() - 96.0, tabs.center().y - 11.0),
-        vec2(96.0, 22.0),
-    );
-    let line_end = if settings.tab == Tab::Overview {
-        if button(
-            ui,
-            Id::new("views"),
-            views_button,
-            "VIEWS",
-            colors.accent,
-            state.views_open,
-        )
-        .on_hover_text("Show or hide views and reset the layout")
-        .clicked()
-        {
-            state.views_open = !state.views_open;
-            state.theme_open = false;
-            state.sources_open = false;
-            state.menu = None;
-        }
-        views_button.left() - GAP
-    } else {
-        rect.right()
-    };
-    ui.painter().hline(
-        (tabs.right() + GAP)..=line_end,
-        tabs.center().y,
-        stroke(1.0, BORDER),
-    );
-    [sources_button, theme_button, views_button]
 }
 
 /// The view a page shows; `None` for the overview.
@@ -505,19 +371,20 @@ fn draw_page(
 ) -> Actions {
     match page_module(settings.tab) {
         None => overview::draw(ui, body, state, settings, colors),
-        Some(module) => draw_module(ui, body, module, state, settings, (colors, false)),
+        Some(module) => draw_module(ui, body, module, state, settings, colors),
     }
 }
 
-/// Draws one view into `rect`; `compact` leaves out details for small panels.
+/// Draws one view into `rect`, without some details if it is small.
 fn draw_module(
     ui: &mut Ui,
     rect: Rect,
     module: Module,
     state: &mut ViewState,
     settings: &mut AnalyzerSettings,
-    (colors, compact): (&Colors, bool),
+    colors: &Colors,
 ) -> Actions {
+    let compact = rect.width() < COMPACT_WIDTH || rect.height() < COMPACT_HEIGHT;
     // A right click on a view opens its popup there.
     let right_click = ui.input(|input| {
         input
@@ -526,16 +393,14 @@ fn draw_module(
             .then(|| input.pointer.interact_pos())
             .flatten()
     });
-    if let Some(pointer) = right_click.filter(|pointer| rect.contains(*pointer)) {
-        state.menu = Some(menu::ViewMenu {
+    let visible = rect.intersect(ui.clip_rect());
+    if let Some(pointer) = right_click.filter(|pointer| visible.contains(*pointer)) {
+        state.popover = Some(Popover::View(menu::ViewMenu {
             module,
             at: pointer,
             pivot: Align2::LEFT_TOP,
             opener: None,
-        });
-        state.theme_open = false;
-        state.views_open = false;
-        state.sources_open = false;
+        }));
     }
     let mut actions = Actions::default();
     let styles = &settings.styles;
@@ -641,21 +506,18 @@ fn settings_button(
     colors: &Colors,
 ) {
     let rect = settings_button_rect(panel);
-    let open = state.menu.is_some_and(|menu| menu.module == module);
+    let open = matches!(state.popover, Some(Popover::View(menu)) if menu.module == module);
     let response = ui
         .interact(rect, Id::new(("settings-button", module)), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text("Settings and colors of this view (or right-click it)");
     if response.clicked() {
-        state.menu = (!open).then_some(menu::ViewMenu {
+        state.popover = (!open).then_some(Popover::View(menu::ViewMenu {
             module,
             at: rect.right_bottom() + vec2(0.0, 6.0),
             pivot: Align2::RIGHT_TOP,
             opener: Some(rect),
-        });
-        state.theme_open = false;
-        state.views_open = false;
-        state.sources_open = false;
+        }));
     }
     let lit = open || response.hovered();
     let painter = ui.painter();

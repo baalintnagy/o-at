@@ -30,6 +30,8 @@ const TRUE_PEAK_LIMIT_DB: f32 = -1.0;
 const COMPACT_BARS_WIDTH: f32 = 84.0;
 const HISTORY_SCALE_WIDTH: f32 = 30.0;
 const MIN_HISTORY_WIDTH: f32 = 140.0;
+/// Smallest distance between the meters' scale labels in logical pixels.
+const MIN_LABEL_DISTANCE: f32 = 11.0;
 /// Height of the compact readout strip and width of one of its cells.
 const STRIP_HEIGHT: f32 = 44.0;
 const STRIP_CELL_WIDTH: f32 = 84.0;
@@ -722,8 +724,13 @@ fn draw_bars(
         CornerRadius::ZERO,
         alpha(rgb(style.on_target), 0.08),
     );
-    let mut lu = -36;
-    while lu <= 9 {
+    // Labels every 3 LU, or further apart where they would overlap.
+    let lu_height = bars.height() / (top - floor);
+    let step = [3, 6, 9]
+        .into_iter()
+        .find(|step| *step as f32 * lu_height >= MIN_LABEL_DISTANCE)
+        .unwrap_or(12);
+    for lu in (-36..=9).step_by(step) {
         let lufs = target + lu as f32;
         let y = y_of(lufs);
         let label = match settings.scale {
@@ -738,7 +745,6 @@ fn draw_bars(
             TEXT_FAINT,
         );
         painter.hline(diagram.shrink(1.0).x_range(), y, stroke(1.0, grid(painter)));
-        lu += 3;
     }
     let values = [
         (

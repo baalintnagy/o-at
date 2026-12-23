@@ -43,6 +43,9 @@ impl Default for StereoView {
     }
 }
 
+/// Narrowest meters beside the compact panel's scope, in logical pixels.
+const MIN_METERS_WIDTH: f32 = 140.0;
+
 /// Draws the stereo panel of `traces`, each with its view; `sequence` tells new data
 /// from a repeated frame.
 pub fn draw(
@@ -79,16 +82,8 @@ pub fn draw(
         } else {
             76.0
         };
-        let scope_side = (content.height() - meters_height - 8.0).min(content.width());
-        let scope = Rect::from_center_size(
-            pos2(content.center().x, content.top() + scope_side * 0.5),
-            vec2(scope_side, scope_side),
-        );
+        let (scope, meters) = place_compact(content, meters_height);
         draw_scope(&painter, scope, scopes, (settings, style), frozen);
-        let meters = Rect::from_min_max(
-            pos2(content.left(), content.bottom() - meters_height),
-            content.max,
-        );
         if overlay {
             draw_correlations(ui, meters, traces);
         } else {
@@ -134,6 +129,35 @@ pub fn draw(
     } else {
         draw_band_image(&painter, image, &first.signal.spectrum.bands, style);
     }
+}
+
+/// Places the compact panel's scope and meters: the meters below the scope, or beside it
+/// where that leaves the scope more room.
+fn place_compact(content: Rect, meters_height: f32) -> (Rect, Rect) {
+    let stacked = (content.height() - meters_height - 8.0).min(content.width());
+    let beside = content
+        .height()
+        .min(content.width() - MIN_METERS_WIDTH - 20.0);
+    if beside > stacked {
+        let scope = Rect::from_min_size(content.min, vec2(beside, beside));
+        let meters = Rect::from_min_size(
+            pos2(
+                scope.right() + 20.0,
+                scope.center().y - meters_height.min(beside) * 0.5,
+            ),
+            vec2(content.right() - scope.right() - 20.0, meters_height),
+        );
+        return (scope, meters);
+    }
+    let scope = Rect::from_center_size(
+        pos2(content.center().x, content.top() + stacked * 0.5),
+        vec2(stacked, stacked),
+    );
+    let meters = Rect::from_min_max(
+        pos2(content.left(), content.bottom() - meters_height),
+        content.max,
+    );
+    (scope, meters)
 }
 
 /// Scope coordinates of a frame: side across, mid up, full scale on the diamond's edge.

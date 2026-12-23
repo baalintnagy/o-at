@@ -1,12 +1,18 @@
 //! The overview: the chosen views in rows. Each view can be shown or hidden, moved by
-//! dragging its title and resized by dragging the gaps around it.
+//! dragging its title and resized by dragging the gaps around it. A window too narrow for
+//! a row's views wraps them onto more lines, and one too low for the lines scrolls; the
+//! stored layout stays as it is.
 
 use aud_ui::theme::{BORDER, PANEL_RAISED, TEXT, TEXT_DIM, alpha, font, stroke};
-use egui::{CornerRadius, CursorIcon, Id, Pos2, Rect, Response, Sense, StrokeKind, Ui, pos2, vec2};
+use egui::{
+    CornerRadius, CursorIcon, Id, Pos2, Rect, Response, ScrollArea, Sense, StrokeKind, Ui,
+    UiBuilder, pos2, vec2,
+};
 
 use crate::layout::{DropZone, MIN_WEIGHT, Module, OverviewLayout};
 use crate::settings::AnalyzerSettings;
 use crate::view::colormap::Colors;
+use crate::view::menu::show_scroll_bar;
 use crate::view::plot::message;
 use crate::view::{Actions, GAP, ViewState, draw_module};
 
@@ -15,9 +21,6 @@ const MIN_MODULE_WIDTH: f32 = 200.0;
 const MIN_MODULE_HEIGHT: f32 = 140.0;
 /// Height of the draggable title strip.
 const TITLE_HEIGHT: f32 = 30.0;
-/// Panels narrower or lower than this draw their compact version.
-const COMPACT_WIDTH: f32 = 560.0;
-const COMPACT_HEIGHT: f32 = 300.0;
 
 /// Overview interaction kept between frames.
 #[derive(Default)]
@@ -32,19 +35,156 @@ struct Cell {
     rect: Rect,
 }
 
-/// Gaps closer than this to a gap in the row above line up with it, in logical pixels.
-const SNAP_DISTANCE: f32 = 8.0;
+/// The visible modules' places, in lines: the layout's rows, or parts of them where a row
+/// is too narrow for its modules.
+struct Arrangement {
+    lines: Vec<Vec<Cell>>,
+    /// Whether a row takes more than one line.
+    wrapped: bool,
+    /// Height of all lines and the gaps between them.
+    height: f32,
+}
 
-/// Places the visible modules in `body`, lining up nearly aligned gaps between rows.
-fn arrange(layout: &OverviewLayout, body: Rect) -> Vec<Vec<Cell>> {
-    let mut rows = place(layout, body);
-    for index in 1..rows.len() {
-        let above: Vec<f32> = rows[index - 1]
+/// Gaps closer than this to a gap in the line above line up with it, in logical pixels.
+const SNAP_DISTANCE: f32 = 8.0;
+/// Smallest width of a module in a line; below the smallest width it can be dragged to.
+const MIN_CELL_WIDTH: f32 = 170.0;
+/// Smallest height of a line once rows wrap. The overview scrolls when the lines do not
+/// fit.
+const MIN_WRAPPED_HEIGHT: f32 = 200.0;
+/// Room for the scroll bar beside the views.
+const SCROLL_BAR_WIDTH: f32 = 12.0;
+
+/// The width a module needs to share a line with others.
+fn needed_width(module: Module) -> f32 {
+    match module {
+        Module::Loudness => MIN_CELL_WIDTH,
+        Module::Stereo | Module::Oscilloscope => 240.0,
+        Module::Spectrum | Module::Sonogram | Module::Spectral | Module::Surface => 270.0,
+    }
+}
+
+/// Splits a row into lines whose modules have the width they need in `width`.
+fn wrap(row: &[Module], width: f32) -> Vec<Vec<Module>> {
+    let mut lines: Vec<Vec<Module>> = Vec::new();
+    let mut used = 0.0;
+    for module in row {
+        let needed = needed_width(*module);
+        match lines.last_mut() {
+            Some(line) if used + GAP + needed <= width => {
+                line.push(*module);
+                used += GAP + needed;
+            }
+            _ => {
+                lines.push(vec![*module]);
+                used = needed;
+            }
+        }
+    }
+    lines
+}
+
+/// Shares `total` by `weights`, giving each at least `min` where `total` allows it.
+fn share(total: f32, weights: &[f32], min: f32) -> Vec<f32> {
+    let min = min.min(total / weights.len().max(1) as f32);
+    let mut at_min = vec![false; weights.len()];
+    loop {
+        let (count, weight) = at_min
+            .iter()
+            .zip(weights)
+            .filter(|(at_min, _)| !**at_min)
+            .fold((0, 0.0), |(count, sum), (_, weight)| {
+                (count + 1, sum + weight)
+            });
+        let rest = total - min * (weights.len() - count) as f32;
+        let sizes: Vec<f32> = at_min
+            .iter()
+            .zip(weights)
+            .map(|(at_min, share)| if *at_min { min } else { rest * share / weight })
+            .collect();
+        let mut changed = false;
+        for (at_min, size) in at_min.iter_mut().zip(&sizes) {
+            // The tolerance keeps rounding from raising the last share.
+            if !*at_min && *size < min - 0.01 {
+                *at_min = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return sizes;
+        }
+    }
+}
+
+/// Places the visible modules in `body`, or beyond its lower edge where they need more
+/// height, lining up nearly aligned gaps between lines.
+fn arrange(layout: &OverviewLayout, body: Rect) -> Arrangement {
+    let rows = layout.rows();
+    let (weights, modules): (Vec<f32>, Vec<Vec<Module>>) = rows
+        .iter()
+        .zip(layout.heights())
+        .flat_map(|(row, weight)| {
+            wrap(row, body.width())
+                .into_iter()
+                .map(move |line| (weight, line))
+        })
+        .unzip();
+    let wrapped = modules.len() > rows.len();
+    let min_height = if wrapped {
+        MIN_WRAPPED_HEIGHT
+    } else {
+        MIN_MODULE_HEIGHT
+    };
+    let gaps = GAP * modules.len().saturating_sub(1) as f32;
+    let height = body.height().max(min_height * modules.len() as f32 + gaps);
+    let mut top = body.top();
+    let mut lines: Vec<Vec<Cell>> = modules
+        .iter()
+        .zip(share(height - gaps, &weights, min_height))
+        .map(|(line, height)| {
+            let area = Rect::from_min_size(pos2(body.left(), top), vec2(body.width(), height));
+            top += height + GAP;
+            place_line(layout, line, area)
+        })
+        .collect();
+    align_gaps(&mut lines);
+    Arrangement {
+        lines,
+        wrapped,
+        height,
+    }
+}
+
+/// Places the modules of one line side by side in `area` by their weights.
+fn place_line(layout: &OverviewLayout, line: &[Module], area: Rect) -> Vec<Cell> {
+    let weights: Vec<f32> = line
+        .iter()
+        .map(|module| layout.placement(*module).width.max(MIN_WEIGHT))
+        .collect();
+    let total = area.width() - GAP * line.len().saturating_sub(1) as f32;
+    let mut left = area.left();
+    line.iter()
+        .zip(share(total, &weights, MIN_CELL_WIDTH))
+        .map(|(module, width)| {
+            let rect = Rect::from_min_size(pos2(left, area.top()), vec2(width, area.height()));
+            left += width + GAP;
+            Cell {
+                module: *module,
+                rect,
+            }
+        })
+        .collect()
+}
+
+/// Lines up gaps between modules with nearly aligned ones in the line above.
+fn align_gaps(lines: &mut [Vec<Cell>]) {
+    for index in 1..lines.len() {
+        let above: Vec<f32> = lines[index - 1]
             .windows(2)
             .map(|pair| pair[0].rect.right())
             .collect();
-        for cell in 0..rows[index].len().saturating_sub(1) {
-            let edge = rows[index][cell].rect.right();
+        for cell in 0..lines[index].len().saturating_sub(1) {
+            let edge = lines[index][cell].rect.right();
             let Some(target) = above
                 .iter()
                 .copied()
@@ -53,47 +193,10 @@ fn arrange(layout: &OverviewLayout, body: Rect) -> Vec<Vec<Cell>> {
             else {
                 continue;
             };
-            rows[index][cell].rect.max.x = target;
-            rows[index][cell + 1].rect.min.x = target + GAP;
+            lines[index][cell].rect.max.x = target;
+            lines[index][cell + 1].rect.min.x = target + GAP;
         }
     }
-    rows
-}
-
-/// Places the visible modules in `body` by their weights.
-fn place(layout: &OverviewLayout, body: Rect) -> Vec<Vec<Cell>> {
-    let rows = layout.rows();
-    let heights = layout.heights();
-    let total_height = body.height() - GAP * (rows.len().saturating_sub(1)) as f32;
-    let height_sum: f32 = heights.iter().sum();
-    let mut top = body.top();
-    rows.iter()
-        .zip(&heights)
-        .map(|(modules, weight)| {
-            let height = total_height * weight / height_sum;
-            let total_width = body.width() - GAP * (modules.len().saturating_sub(1)) as f32;
-            let width_sum: f32 = modules
-                .iter()
-                .map(|module| layout.placement(*module).width.max(MIN_WEIGHT))
-                .sum();
-            let mut left = body.left();
-            let cells = modules
-                .iter()
-                .map(|module| {
-                    let width =
-                        total_width * layout.placement(*module).width.max(MIN_WEIGHT) / width_sum;
-                    let rect = Rect::from_min_size(pos2(left, top), vec2(width, height));
-                    left += width + GAP;
-                    Cell {
-                        module: *module,
-                        rect,
-                    }
-                })
-                .collect();
-            top += height + GAP;
-            cells
-        })
-        .collect()
 }
 
 /// Where a module dropped at `pointer` on `target` goes.
@@ -125,7 +228,7 @@ fn shift_weights(
     (first, sum - first)
 }
 
-/// Draws the overview page.
+/// Draws the overview page, which scrolls when `body` is too small for its views.
 pub fn draw(
     ui: &mut Ui,
     body: Rect,
@@ -134,36 +237,72 @@ pub fn draw(
     colors: &Colors,
 ) -> Actions {
     settings.overview.normalize();
-    let area = body;
-
-    let rows = arrange(&settings.overview, area);
-    if rows.is_empty() {
+    let arrangement = arrange(&settings.overview, body);
+    if arrangement.lines.is_empty() {
         message(
             ui.painter(),
-            area,
+            body,
             "Every view is hidden: switch one on under VIEWS",
         );
         return Actions::default();
     }
+    if arrangement.height <= body.height() {
+        return draw_views(ui, &arrangement, state, settings, colors);
+    }
+    let width = body.width() - SCROLL_BAR_WIDTH;
+    ui.allocate_new_ui(UiBuilder::new().max_rect(body), |ui| {
+        show_scroll_bar(ui);
+        ScrollArea::vertical()
+            .id_salt("overview-scroll")
+            .auto_shrink(false)
+            .drag_to_scroll(false)
+            .show(ui, |ui| {
+                let area = Rect::from_min_size(ui.max_rect().min, vec2(width, body.height()));
+                let arrangement = arrange(&settings.overview, area);
+                ui.allocate_exact_size(vec2(width, arrangement.height), Sense::hover());
+                draw_views(ui, &arrangement, state, settings, colors)
+            })
+            .inner
+    })
+    .inner
+}
+
+/// Draws the views in their places, and the handles between them.
+fn draw_views(
+    ui: &mut Ui,
+    arrangement: &Arrangement,
+    state: &mut ViewState,
+    settings: &mut AnalyzerSettings,
+    colors: &Colors,
+) -> Actions {
+    let lines = &arrangement.lines;
     // The title strips are registered before the views, so the buttons in the views'
     // headers lie on top of them and receive their clicks.
-    let strips = title_strips(ui, &rows);
+    let strips = title_strips(ui, lines);
     let mut actions = Actions::default();
-    for cell in rows.iter().flatten() {
-        let compact = cell.rect.width() < COMPACT_WIDTH || cell.rect.height() < COMPACT_HEIGHT;
+    let visible = ui.clip_rect();
+    for cell in lines
+        .iter()
+        .flatten()
+        .filter(|cell| visible.intersects(cell.rect))
+    {
         actions = actions.or(draw_module(
             ui,
             cell.rect,
             cell.module,
             state,
             settings,
-            (colors, compact),
+            colors,
         ));
     }
-    resize_handles(ui, &rows, area, &mut settings.overview, colors);
+    column_handles(ui, lines, &mut settings.overview, colors);
+    // Wrapped lines have no height of their own to change.
+    if !arrangement.wrapped {
+        row_handles(ui, lines, &mut settings.overview, colors);
+    }
     move_handles(
         ui,
-        (&rows, &strips),
+        (lines, &strips),
         &mut state.overview,
         &mut settings.overview,
         colors,
@@ -171,18 +310,10 @@ pub fn draw(
     actions
 }
 
-/// Drag handles in the gaps between modules and between rows.
-fn resize_handles(
-    ui: &mut Ui,
-    rows: &[Vec<Cell>],
-    area: Rect,
-    layout: &mut OverviewLayout,
-    colors: &Colors,
-) {
-    for (row_index, cells) in rows.iter().enumerate() {
-        let row_rect = cells
-            .iter()
-            .fold(Rect::NOTHING, |bounds, cell| bounds.union(cell.rect));
+/// Drag handles in the gaps between the modules of a line.
+fn column_handles(ui: &mut Ui, rows: &[Vec<Cell>], layout: &mut OverviewLayout, colors: &Colors) {
+    for cells in rows {
+        let row_rect = bounds(cells);
         let weight_sum: f32 = cells
             .iter()
             .map(|cell| layout.placement(cell.module).width.max(MIN_WEIGHT))
@@ -221,39 +352,47 @@ fn resize_handles(
                 layout.placement_mut(pair[1].module).width = second;
             }
         }
-        if row_index + 1 < rows.len() {
-            let below = rows[row_index + 1][0].rect.top();
-            let gap = Rect::from_min_max(
-                pos2(area.left(), row_rect.bottom()),
-                pos2(area.right(), below),
+    }
+}
+
+/// Drag handles in the gaps between rows.
+fn row_handles(ui: &mut Ui, rows: &[Vec<Cell>], layout: &mut OverviewLayout, colors: &Colors) {
+    let heights: f32 = rows.iter().map(|cells| bounds(cells).height()).sum();
+    for (row_index, pair) in rows.windows(2).enumerate() {
+        let (above, below) = (bounds(&pair[0]), bounds(&pair[1]));
+        let gap = Rect::from_min_max(above.left_bottom(), below.right_top());
+        let response = ui
+            .interact(gap, Id::new(("overview-row", row_index)), Sense::drag())
+            .on_hover_cursor(CursorIcon::ResizeVertical);
+        if response.hovered() || response.dragged() {
+            ui.painter().hline(
+                gap.x_range().shrink(8.0),
+                gap.center().y,
+                stroke(2.0, alpha(colors.accent, 0.8)),
             );
-            let response = ui
-                .interact(gap, Id::new(("overview-row", row_index)), Sense::drag())
-                .on_hover_cursor(CursorIcon::ResizeVertical);
-            if response.hovered() || response.dragged() {
-                ui.painter().hline(
-                    gap.x_range().shrink(8.0),
-                    gap.center().y,
-                    stroke(2.0, alpha(colors.accent, 0.8)),
-                );
-            }
-            if response.dragged() {
-                let heights: f32 = layout.row_heights[..rows.len()].iter().sum();
-                let px_per_weight = (area.height() - GAP * (rows.len() - 1) as f32) / heights;
-                let (first, second) = shift_weights(
-                    (
-                        layout.row_heights[row_index],
-                        layout.row_heights[row_index + 1],
-                    ),
-                    response.drag_delta().y,
-                    px_per_weight,
-                    MIN_MODULE_HEIGHT,
-                );
-                layout.row_heights[row_index] = first;
-                layout.row_heights[row_index + 1] = second;
-            }
+        }
+        if response.dragged() {
+            let weights: f32 = layout.row_heights[..rows.len()].iter().sum();
+            let (first, second) = shift_weights(
+                (
+                    layout.row_heights[row_index],
+                    layout.row_heights[row_index + 1],
+                ),
+                response.drag_delta().y,
+                heights / weights,
+                MIN_MODULE_HEIGHT,
+            );
+            layout.row_heights[row_index] = first;
+            layout.row_heights[row_index + 1] = second;
         }
     }
+}
+
+/// The rectangle around a line's modules.
+fn bounds(cells: &[Cell]) -> Rect {
+    cells
+        .iter()
+        .fold(Rect::NOTHING, |bounds, cell| bounds.union(cell.rect))
 }
 
 /// The draggable title strip of each module, in the order of `rows`.
@@ -368,13 +507,70 @@ fn move_handles(
 mod tests {
     use egui::{Rect, pos2};
 
-    use super::{DropZone, arrange, drop_zone, shift_weights};
-    use crate::layout::OverviewLayout;
+    use super::{DropZone, MIN_WRAPPED_HEIGHT, arrange, drop_zone, share, shift_weights};
+    use crate::layout::{Module, OverviewLayout};
+    use crate::view::GAP;
+
+    fn area(width: f32, height: f32) -> Rect {
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(width, height))
+    }
+
+    /// The modules of each line in an area.
+    fn lines(layout: &OverviewLayout, area: Rect) -> Vec<Vec<Module>> {
+        arrange(layout, area)
+            .lines
+            .iter()
+            .map(|line| line.iter().map(|cell| cell.module).collect())
+            .collect()
+    }
+
+    #[test]
+    fn rows_wrap_only_where_they_are_too_narrow() {
+        let layout = OverviewLayout::default();
+        // The spectrum, scope and loudness need 270 + 240 + 170 pixels and two gaps.
+        assert_eq!(lines(&layout, area(704.0, 500.0)), layout.rows());
+        assert!(!arrange(&layout, area(704.0, 500.0)).wrapped);
+        assert_eq!(
+            lines(&layout, area(703.0, 500.0)),
+            vec![
+                vec![Module::Spectral, Module::Stereo],
+                vec![Module::Spectrum, Module::Oscilloscope],
+                vec![Module::Loudness],
+            ]
+        );
+        assert_eq!(
+            lines(&layout, area(448.0, 256.0)),
+            vec![
+                vec![Module::Spectral],
+                vec![Module::Stereo],
+                vec![Module::Spectrum],
+                vec![Module::Oscilloscope, Module::Loudness],
+            ]
+        );
+    }
+
+    #[test]
+    fn lines_that_do_not_fit_extend_below_the_area() {
+        let layout = OverviewLayout::default();
+        let fitting = arrange(&layout, area(928.0, 496.0));
+        assert_eq!(fitting.height, 496.0);
+        let scrolling = arrange(&layout, area(448.0, 256.0));
+        assert_eq!(scrolling.height, 4.0 * MIN_WRAPPED_HEIGHT + 3.0 * GAP);
+        let last = scrolling.lines[3][0].rect;
+        assert!((last.bottom() - scrolling.height).abs() < 0.01);
+    }
+
+    #[test]
+    fn shares_keep_the_minimum_and_the_total() {
+        assert_eq!(share(300.0, &[1.0, 2.0], 50.0), vec![100.0, 200.0]);
+        assert_eq!(share(300.0, &[1.0, 9.0], 50.0), vec![50.0, 250.0]);
+        assert_eq!(share(60.0, &[1.0, 9.0], 50.0), vec![30.0, 30.0]);
+        assert!(share(60.0, &[], 50.0).is_empty());
+    }
 
     #[test]
     fn modules_fill_the_area_by_weight() {
-        let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(1_000.0, 612.0));
-        let rows = arrange(&OverviewLayout::default(), area);
+        let rows = arrange(&OverviewLayout::default(), area(1_000.0, 612.0)).lines;
         assert_eq!(rows.len(), 2);
         let last = rows[1].last().expect("a module").rect;
         assert!((last.right() - 1_000.0).abs() < 0.01);

@@ -15,8 +15,9 @@ rust-version = "1.88"
 authors = ["baalintnagy"]
 license = "MIT"
 
-# NIH-plug's `nih_plug` crate at the pinned revision (de42101) with a fix for the
-# standalone audio input; see vendor/README.md. Remove this once upstream has the fix.
+# NIH-plug's `nih_plug` crate at the pinned revision (de42101) with fixes for the
+# standalone audio input and support for hosts that resize editors; see vendor/README.md.
+# Remove this once upstream has both.
 [patch."https://github.com/robbert-vdh/nih-plug.git"]
 nih_plug = { path = "vendor/nih_plug" }
 

@@ -7,7 +7,7 @@ use aud_ui::widgets::{button, segmented};
 use egui::color_picker::{Alpha, color_edit_button_srgba};
 use egui::{
     Align2, Area, Color32, ComboBox, Context, CornerRadius, Frame, Grid, Id, Key, Margin, Order,
-    Pos2, Rect, RichText, Sense, Slider, Ui, vec2,
+    Pos2, Rect, RichText, ScrollArea, Sense, Slider, Ui, Vec2, vec2,
 };
 
 use crate::layout::{Module, OverviewLayout};
@@ -18,10 +18,12 @@ use crate::settings::{
 };
 use crate::sources::SourceList;
 use crate::style::{HeatStyle, Paint, PlotStyle, Rgb, ViewStyles};
-use crate::view::Actions;
 use crate::view::colormap::{Colors, rgb};
+use crate::view::header::{full_screen_hint, full_screen_label, sources_label};
 use crate::view::plot::text_width;
 use crate::view::sources::source_color;
+use crate::view::{Actions, Popover};
+use crate::window::WindowState;
 
 /// Width of the menus' sliders in logical pixels.
 const SLIDER_WIDTH: f32 = 130.0;
@@ -305,13 +307,49 @@ fn draw_entries(ui: &mut Ui, id: Id, entries: Vec<Entry<'_>>) {
         });
 }
 
-/// The frame of the menus: the panel color with the accent as border.
-pub(super) fn frame(accent: Color32) -> Frame {
-    Frame::NONE
-        .fill(PANEL)
-        .stroke(stroke(1.0, accent))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(12))
+/// Keeps the scroll bars in `ui` visible while the pointer is elsewhere, so cut-off
+/// content does not go unnoticed.
+pub(super) fn show_scroll_bar(ui: &mut Ui) {
+    let scroll = &mut ui.spacing_mut().scroll;
+    scroll.floating_width = 4.0;
+    // Beside the content instead of over it.
+    scroll.floating_allocated_width = 8.0;
+    scroll.dormant_handle_opacity = 0.6;
+}
+
+/// Space inside a popup's border, in logical pixels.
+const POPUP_MARGIN: i8 = 12;
+
+/// Draws a popup's `content` in `area`: the panel color with the accent as border, at most
+/// `max_width` wide. It scrolls when the window is too small for it. Returns the popup's
+/// rectangle.
+pub(super) fn popup(
+    context: &Context,
+    area: Area,
+    accent: Color32,
+    max_width: f32,
+    content: impl FnOnce(&mut Ui),
+) -> Rect {
+    let border = 2.0 * (f32::from(POPUP_MARGIN) + 1.0);
+    let room = context.screen_rect().size() - Vec2::splat(border);
+    let size = vec2(room.x.min(max_width), room.y);
+    area.order(Order::Foreground)
+        .constrain(true)
+        .show(context, |ui| {
+            Frame::NONE
+                .fill(PANEL)
+                .stroke(stroke(1.0, accent))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(POPUP_MARGIN))
+                .show(ui, |ui| {
+                    // An area offers its content only the size it had in the last frame.
+                    ui.set_max_size(size);
+                    show_scroll_bar(ui);
+                    ScrollArea::both().show(ui, content);
+                });
+        })
+        .response
+        .rect
 }
 
 /// Whether a menu at `rect` should close: Esc, or a press elsewhere while no color
@@ -629,74 +667,63 @@ pub fn view_menu(
     let id = Id::new(("view-menu", menu.module));
     let mut reset_colors = false;
     let mut actions = Actions::default();
-    let response = Area::new(id)
-        .order(Order::Foreground)
-        .pivot(menu.pivot)
-        .fixed_pos(menu.at)
-        .constrain(true)
-        .show(context, |ui| {
-            frame(colors.accent).show(ui, |ui| {
-                ui.set_max_width(460.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(menu.module.label())
-                            .size(12.0)
-                            .color(colors.accent),
-                    );
-                    ui.add_space(16.0);
-                    let (rect, _) = ui.allocate_exact_size(vec2(180.0, 22.0), Sense::hover());
-                    if let Some(index) = segmented(
-                        ui,
-                        "view-menu-tab",
-                        rect,
-                        &["SETTINGS", "COLORS"],
-                        usize::from(*tab == MenuTab::Colors),
-                        colors.accent,
-                    ) {
-                        *tab = if index == 0 {
-                            MenuTab::Settings
-                        } else {
-                            MenuTab::Colors
+    let area = Area::new(id).pivot(menu.pivot).fixed_pos(menu.at);
+    let rect = popup(context, area, colors.accent, 460.0, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(menu.module.label())
+                    .size(12.0)
+                    .color(colors.accent),
+            );
+            ui.add_space(16.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(180.0, 22.0), Sense::hover());
+            if let Some(index) = segmented(
+                ui,
+                "view-menu-tab",
+                rect,
+                &["SETTINGS", "COLORS"],
+                usize::from(*tab == MenuTab::Colors),
+                colors.accent,
+            ) {
+                *tab = if index == 0 {
+                    MenuTab::Settings
+                } else {
+                    MenuTab::Colors
+                };
+            }
+        });
+        ui.add_space(8.0);
+        match tab {
+            MenuTab::Settings => {
+                Grid::new((id, "settings"))
+                    .num_columns(2)
+                    .spacing(vec2(12.0, 6.0))
+                    .show(ui, |ui| {
+                        let mut grid = SettingsGrid {
+                            ui,
+                            accent: colors.accent,
                         };
-                    }
-                });
+                        actions =
+                            settings_tab(&mut grid, menu.module, (&mut *settings, &mut *sources));
+                    });
+            }
+            MenuTab::Colors => {
+                draw_entries(ui, id, entries(menu.module, settings));
                 ui.add_space(8.0);
-                match tab {
-                    MenuTab::Settings => {
-                        Grid::new((id, "settings"))
-                            .num_columns(2)
-                            .spacing(vec2(12.0, 6.0))
-                            .show(ui, |ui| {
-                                let mut grid = SettingsGrid {
-                                    ui,
-                                    accent: colors.accent,
-                                };
-                                actions = settings_tab(
-                                    &mut grid,
-                                    menu.module,
-                                    (&mut *settings, &mut *sources),
-                                );
-                            });
-                    }
-                    MenuTab::Colors => {
-                        draw_entries(ui, id, entries(menu.module, settings));
-                        ui.add_space(8.0);
-                        reset_colors = ui.button("Reset this view's colors").clicked();
-                    }
-                }
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("double-click a slider to reset it · Esc closes")
-                        .size(10.0)
-                        .color(TEXT_FAINT),
-                );
-            });
-        })
-        .response;
+                reset_colors = ui.button("Reset this view's colors").clicked();
+            }
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("double-click a slider to reset it · Esc closes")
+                .size(10.0)
+                .color(TEXT_FAINT),
+        );
+    });
     if reset_colors {
         settings.styles.reset(menu.module);
     }
-    (!should_close(context, response.rect, menu.opener), actions)
+    (!should_close(context, rect, menu.opener), actions)
 }
 
 /// The THEME panel below its button. Returns `false` when it closed.
@@ -708,70 +735,98 @@ pub fn theme_panel(
 ) -> bool {
     let id = Id::new("theme-panel");
     let mut reset_views = false;
-    let response = Area::new(id)
-        .order(Order::Foreground)
-        .fixed_pos(button.left_bottom() + vec2(-300.0, 8.0))
-        .constrain(true)
-        .show(context, |ui| {
-            frame(colors.accent).show(ui, |ui| {
-                ui.set_max_width(460.0);
-                ui.label(RichText::new("THEME").size(12.0).color(colors.accent));
-                ui.label(
-                    RichText::new("Buttons, tabs, sliders and panel marks; never the diagrams")
-                        .size(10.0)
-                        .color(TEXT_DIM),
-                );
-                ui.add_space(6.0);
-                Grid::new((id, "theme"))
-                    .num_columns(2)
-                    .spacing(vec2(10.0, 6.0))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Preset").color(TEXT));
-                        let mut scheme = settings.scheme;
-                        ComboBox::from_id_salt((id, "scheme"))
-                            .selected_text(ColorScheme::LABELS[scheme.index()])
-                            .show_ui(ui, |ui| {
-                                for (choice, label) in
-                                    ColorScheme::ALL.iter().zip(ColorScheme::LABELS)
-                                {
-                                    ui.selectable_value(&mut scheme, *choice, *label);
-                                }
-                            });
-                        if scheme != settings.scheme {
-                            settings.scheme = scheme;
+    let area = Area::new(id).fixed_pos(button.left_bottom() + vec2(-300.0, 8.0));
+    let rect = popup(context, area, colors.accent, 460.0, |ui| {
+        ui.label(RichText::new("THEME").size(12.0).color(colors.accent));
+        ui.label(
+            RichText::new("Buttons, tabs, sliders and panel marks; never the diagrams")
+                .size(10.0)
+                .color(TEXT_DIM),
+        );
+        ui.add_space(6.0);
+        Grid::new((id, "theme"))
+            .num_columns(2)
+            .spacing(vec2(10.0, 6.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Preset").color(TEXT));
+                let mut scheme = settings.scheme;
+                ComboBox::from_id_salt((id, "scheme"))
+                    .selected_text(ColorScheme::LABELS[scheme.index()])
+                    .show_ui(ui, |ui| {
+                        for (choice, label) in ColorScheme::ALL.iter().zip(ColorScheme::LABELS) {
+                            ui.selectable_value(&mut scheme, *choice, *label);
                         }
-                        ui.end_row();
-                        ui.label(RichText::new("Accent").color(TEXT));
-                        let mut accent = Colors::accent_of(settings.scheme, settings.accent);
-                        let before = accent;
-                        swatch(ui, &mut accent);
-                        if accent != before {
-                            settings.accent = accent;
-                            settings.scheme = ColorScheme::Custom;
-                        }
-                        ui.end_row();
                     });
-                ui.add_space(10.0);
-                draw_entries(
-                    ui,
-                    Id::new((id, "plot")),
-                    plot_entries(&mut settings.plot).into(),
-                );
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("Right-click any diagram to set its own colors.")
-                        .size(10.0)
-                        .color(TEXT_DIM),
-                );
-                ui.add_space(4.0);
-                reset_views = ui.button("Reset every view's colors").clicked();
+                if scheme != settings.scheme {
+                    settings.scheme = scheme;
+                }
+                ui.end_row();
+                ui.label(RichText::new("Accent").color(TEXT));
+                let mut accent = Colors::accent_of(settings.scheme, settings.accent);
+                let before = accent;
+                swatch(ui, &mut accent);
+                if accent != before {
+                    settings.accent = accent;
+                    settings.scheme = ColorScheme::Custom;
+                }
+                ui.end_row();
             });
-        })
-        .response;
+        ui.add_space(10.0);
+        draw_entries(
+            ui,
+            Id::new((id, "plot")),
+            plot_entries(&mut settings.plot).into(),
+        );
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("Right-click any diagram to set its own colors.")
+                .size(10.0)
+                .color(TEXT_DIM),
+        );
+        ui.add_space(4.0);
+        reset_views = ui.button("Reset every view's colors").clicked();
+    });
     if reset_views {
         settings.styles = ViewStyles::default();
     }
-    !should_close(context, response.rect, Some(button))
+    !should_close(context, rect, Some(button))
+}
+
+/// The MENU panel below its button: the header buttons a narrow window has no room for.
+/// Returns whether it is still open and the popup chosen in it.
+pub fn more_panel(
+    context: &Context,
+    button_rect: Rect,
+    buses: usize,
+    (colors, window): (&Colors, &WindowState),
+) -> (bool, Option<Popover>) {
+    const BUTTON_SIZE: Vec2 = vec2(120.0, 22.0);
+    let area = Area::new(Id::new("more-panel"))
+        .pivot(Align2::RIGHT_TOP)
+        .fixed_pos(button_rect.right_bottom() + vec2(0.0, 8.0));
+    let mut chosen = None;
+    let mut full_screen = false;
+    let rect = popup(context, area, colors.accent, BUTTON_SIZE.x, |ui| {
+        let mut entry = |key: &str, label: &str, lit: bool| {
+            let (rect, _) = ui.allocate_exact_size(BUTTON_SIZE, Sense::hover());
+            button(ui, Id::new(("more", key)), rect, label, colors.accent, lit)
+        };
+        if entry("sources", &sources_label(buses), false).clicked() {
+            chosen = Some(Popover::Sources);
+        }
+        if entry("theme", "THEME", false).clicked() {
+            chosen = Some(Popover::Theme);
+        }
+        let label = full_screen_label(window);
+        full_screen = entry("full-screen", label, window.is_full_screen())
+            .on_hover_text(full_screen_hint(window))
+            .clicked();
+    });
+    if full_screen {
+        window.toggle_full_screen();
+    }
+    let still_open = !full_screen && !should_close(context, rect, Some(button_rect));
+    (still_open, chosen)
 }
 
 /// The overview's VIEWS panel below its button: shows or hides each view and resets the
@@ -785,68 +840,59 @@ pub fn views_panel(
     const BUTTON_WIDTH: f32 = 104.0;
     const COLUMNS: usize = 2;
     let id = Id::new("views-panel");
-    let response = Area::new(id)
-        .order(Order::Foreground)
+    let area = Area::new(id)
         .pivot(Align2::RIGHT_TOP)
-        .fixed_pos(button_rect.right_bottom() + vec2(0.0, 8.0))
-        .constrain(true)
-        .show(context, |ui| {
-            frame(colors.accent).show(ui, |ui| {
-                ui.label(RichText::new("VIEWS").size(12.0).color(colors.accent));
-                ui.label(
-                    RichText::new("The views the overview shows")
-                        .size(10.0)
-                        .color(TEXT_DIM),
-                );
-                ui.add_space(6.0);
-                Grid::new((id, "views"))
-                    .num_columns(COLUMNS)
-                    .spacing(vec2(8.0, 6.0))
-                    .show(ui, |ui| {
-                        for (index, module) in Module::ALL.into_iter().enumerate() {
-                            let visible = layout.placement(module).visible;
-                            let (rect, _) = ui.allocate_exact_size(
-                                vec2(BUTTON_WIDTH, CONTROL_HEIGHT),
-                                Sense::hover(),
-                            );
-                            let id = Id::new(("views-toggle", module));
-                            if button(ui, id, rect, module.label(), colors.accent, visible)
-                                .clicked()
-                            {
-                                layout.set_visible(module, !visible);
-                            }
-                            if index % COLUMNS == COLUMNS - 1 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-                ui.add_space(10.0);
-                let (rect, _) = ui.allocate_exact_size(
-                    vec2(BUTTON_WIDTH * COLUMNS as f32 + 8.0, CONTROL_HEIGHT),
-                    Sense::hover(),
-                );
-                if button(
-                    ui,
-                    Id::new("views-reset"),
-                    rect,
-                    "RESET LAYOUT",
-                    colors.accent,
-                    false,
-                )
-                .clicked()
-                {
-                    *layout = OverviewLayout::default();
+        .fixed_pos(button_rect.right_bottom() + vec2(0.0, 8.0));
+    let rect = popup(context, area, colors.accent, 460.0, |ui| {
+        ui.label(RichText::new("VIEWS").size(12.0).color(colors.accent));
+        ui.label(
+            RichText::new("The views the overview shows")
+                .size(10.0)
+                .color(TEXT_DIM),
+        );
+        ui.add_space(6.0);
+        Grid::new((id, "views"))
+            .num_columns(COLUMNS)
+            .spacing(vec2(8.0, 6.0))
+            .show(ui, |ui| {
+                for (index, module) in Module::ALL.into_iter().enumerate() {
+                    let visible = layout.placement(module).visible;
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(BUTTON_WIDTH, CONTROL_HEIGHT), Sense::hover());
+                    let id = Id::new(("views-toggle", module));
+                    if button(ui, id, rect, module.label(), colors.accent, visible).clicked() {
+                        layout.set_visible(module, !visible);
+                    }
+                    if index % COLUMNS == COLUMNS - 1 {
+                        ui.end_row();
+                    }
                 }
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("drag a title to move · drag a gap to resize · Esc closes")
-                        .size(10.0)
-                        .color(TEXT_FAINT),
-                );
             });
-        })
-        .response;
-    !should_close(context, response.rect, Some(button_rect))
+        ui.add_space(10.0);
+        let (rect, _) = ui.allocate_exact_size(
+            vec2(BUTTON_WIDTH * COLUMNS as f32 + 8.0, CONTROL_HEIGHT),
+            Sense::hover(),
+        );
+        if button(
+            ui,
+            Id::new("views-reset"),
+            rect,
+            "RESET LAYOUT",
+            colors.accent,
+            false,
+        )
+        .clicked()
+        {
+            *layout = OverviewLayout::default();
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("drag a title to move · drag a gap to resize · Esc closes")
+                .size(10.0)
+                .color(TEXT_FAINT),
+        );
+    });
+    !should_close(context, rect, Some(button_rect))
 }
 
 #[cfg(test)]

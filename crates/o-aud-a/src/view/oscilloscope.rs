@@ -509,7 +509,7 @@ pub fn draw(
     } else {
         2
     };
-    for division in (0..=DIVISIONS_X).step_by(2) {
+    for division in (0..=DIVISIONS_X).step_by(label_step(plot.width())) {
         let fraction = division as f32 / DIVISIONS_X as f32;
         let ms = 1_000.0 * (fraction - PRE_TRIGGER) * span as f32 / rate;
         let mut text = if ms.abs() < 1e-3 {
@@ -673,7 +673,7 @@ fn draw_roll(
         mono(10.0),
         TEXT_DIM,
     );
-    for division in (0..=DIVISIONS_X).step_by(2) {
+    for division in (0..=DIVISIONS_X).step_by(label_step(plot.width())) {
         let fraction = division as f32 / DIVISIONS_X as f32;
         let ago = (1.0 - fraction) * span_s;
         let (text, align) = if division == DIVISIONS_X {
@@ -715,6 +715,16 @@ fn draw_roll(
             }
         }
         tooltip(&painter, pointer, plot, &tip);
+    }
+}
+
+/// Divisions between two time labels, fewer labels in narrow plots.
+fn label_step(width: f32) -> usize {
+    const ROOM_FOR_EVERY_SECOND: f32 = 320.0;
+    if width >= ROOM_FOR_EVERY_SECOND {
+        2
+    } else {
+        DIVISIONS_X / 2
     }
 }
 

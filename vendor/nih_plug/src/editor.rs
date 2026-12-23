@@ -73,7 +73,65 @@ pub trait Editor: Send {
     //       and API agnostic, add a way to ask the GuiContext if the wrapper already provides a
     //       tick function. If it does not, then the Editor implementation must handle this by
     //       itself. This would also need an associated `PREFERRED_FRAME_RATE` constant.
-    // TODO: Host->Plugin resizing
+
+    /// O-AT patch: whether the host may resize the editor from its side. Editors that return `true`
+    /// must implement [`constrain_size()`][Self::constrain_size()] and
+    /// [`set_size()`][Self::set_size()].
+    fn can_resize(&self) -> bool {
+        false
+    }
+
+    /// O-AT patch: the supported size closest to `size`, both in the units of
+    /// [`size()`][Self::size()].
+    fn constrain_size(&self, _size: (u32, u32)) -> (u32, u32) {
+        self.size()
+    }
+
+    /// O-AT patch: the host resized the editor's parent window to `size`, in the units of
+    /// [`size()`][Self::size()]. The editor should resize its window to match without asking the
+    /// host to resize again. May be called from any thread, also while the editor is asking the host
+    /// for a resize.
+    fn set_size(&self, _size: (u32, u32)) {}
+}
+
+/// O-AT patch: converts a host's physical size to the editor's logical one.
+#[allow(unused)]
+fn to_logical((width, height): (u32, u32), scaling_factor: f32) -> (u32, u32) {
+    (
+        (width as f32 / scaling_factor).round() as u32,
+        (height as f32 / scaling_factor).round() as u32,
+    )
+}
+
+/// O-AT patch: the physical size closest to `size` that the editor supports.
+#[allow(unused)]
+pub(crate) fn constrain_physical_size(
+    editor: &dyn Editor,
+    size: (u32, u32),
+    scaling_factor: f32,
+) -> (u32, u32) {
+    let (width, height) = editor.constrain_size(to_logical(size, scaling_factor));
+    (
+        (width as f32 * scaling_factor).round() as u32,
+        (height as f32 * scaling_factor).round() as u32,
+    )
+}
+
+/// O-AT patch: passes a physical size set by the host to a resizable editor. Returns `false` if the
+/// editor cannot be resized. Empty sizes, as reported for minimized windows, are ignored.
+#[allow(unused)]
+pub(crate) fn set_physical_size(
+    editor: &dyn Editor,
+    size: (u32, u32),
+    scaling_factor: f32,
+) -> bool {
+    if !editor.can_resize() {
+        return false;
+    }
+    if size.0 > 0 && size.1 > 0 {
+        editor.set_size(to_logical(size, scaling_factor));
+    }
+    true
 }
 
 /// A raw window handle for platform and GUI framework agnostic editors. This implements

@@ -224,8 +224,7 @@ view rebuilds the rows: dropped on a view's left or right half it joins that row
 on its top or bottom quarter it gets a new row, unless four rows exist. Empty rows
 disappear. Resizing moves weight between the two neighbours of a gap and keeps every
 view at least 200 × 140 pixels. A gap within 8 pixels of a gap in the row above lines
-up with it. Views narrower than 560 or lower than 300 pixels draw
-their compact versions. Panel headers place legends, pills and readouts after the
+up with it. Panel headers place legends, pills and readouts after the
 title and switch to shorter wordings, or leave a text out, when it would not fit; the
 loudness readouts use one column when two would collide. The compact loudness panel
 puts its readouts in a strip above the bars and adds the history when the panel is
@@ -254,10 +253,28 @@ the plot helpers find them.
 
 ## Editor window
 
-NIH-plug's egui adapter keeps its resize request private, and at the pinned revision
-the VST3 and CLAP wrappers do not let hosts resize editors from their side. O-AUD-A
-therefore opens its own egui-baseview window (`src/window.rs`, following
-`nih_plug_egui`) and asks the host to resize it from the resize corner.
+NIH-plug's egui adapter keeps its resize request private and cannot follow a host that
+resizes the editor. O-AUD-A therefore opens its own egui-baseview window
+(`src/window.rs`, following `nih_plug_egui`). The vendored `nih_plug` adds the way from
+the host to the editor: `Editor::can_resize`, `constrain_size` and `set_size`, which the
+VST3, CLAP and standalone wrappers call and which other editors leave at "not
+resizable". The resize corner and FULL SCREEN ask the host for a size instead. Both
+directions end in the next frame; a size the host sets replaces a pending request.
+
+A host that announces no scale factor works in physical pixels. The editor then takes
+the scale from the parent window and tells the host its size in physical pixels.
+
+The smallest size is 480 × 360. The editor adapts its layout instead of scaling it:
+
+- The header (`src/view/header.rs`) first drops the sample rate, then the subtitle. Below
+  about 700 pixels the page tabs become a list with the status beside it, and where the
+  buttons do not fit, SOURCES, THEME and FULL SCREEN move into MENU.
+- The overview wraps a row whose views are too narrow onto more lines, at least 200
+  pixels high, and scrolls when the lines do not fit. This only changes what is drawn:
+  the stored layout returns in a wider window. Wrapped lines have no height handles.
+- Every view narrower than 560 or lower than 300 pixels draws its compact version, on
+  its own page too.
+- Popups scroll when the window is too small for them.
 
 FULL SCREEN (Windows) takes over the host's top-level plugin window: it saves the
 window's style and place, removes its caption and sizing frame, covers the monitor and
@@ -298,7 +315,8 @@ cargo run --release -p o-aud-a --example throughput
 Run it as a debug build for the allocation check. The tests cover EBU Tech 3341
 (stereo 1 kHz at −23 dBFS reads −23.0 LUFS momentary, short-term and integrated at
 44.1, 48 and 96 kHz) and Tech 3342 (a 10 dB step gives 10 LU of range), relative gating,
-true peaks between samples, mono weighting, oscilloscope trigger positions, overview moves, row limits, drop zones and resizing,
+true peaks between samples, mono weighting, oscilloscope trigger positions, overview moves, row limits, drop zones, resizing and wrapping,
+what the header shows at each width, sizes set and declined by the host,
 waveform extents and scales, window calibration, octave smoothing,
 sonogram row mapping, stereo correlation and pan, the capture ring without allocations
 and the worker end to end.

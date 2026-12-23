@@ -2,6 +2,8 @@
 //! a surface of level over stereo position and frequency. Several shown signals are drawn
 //! as ridge lines in their colors in one scene.
 
+use std::mem;
+
 use aud_ui::theme::{TEXT_DIM, TEXT_FAINT, alpha, font, mono, stroke};
 use aud_ui::widgets::panel;
 use egui::{
@@ -259,7 +261,11 @@ fn camera_input(ui: &mut Ui, plot: Rect, settings: &mut SurfaceSettings) {
         settings.pitch_deg = (settings.pitch_deg - delta.y * DRAG_DEG_PER_PX).clamp(low, high);
     }
     if response.hovered() {
-        let (scroll, pinch) = ui.input(|input| (input.smooth_scroll_delta.y, input.zoom_delta()));
+        // Takes the wheel, so a scrolling overview stays in place while zooming.
+        let (scroll, pinch) = ui.input_mut(|input| {
+            let scroll = mem::take(&mut input.smooth_scroll_delta.y);
+            (scroll, input.zoom_delta())
+        });
         let factor = pinch * (scroll * ZOOM_PER_SCROLL_PX).exp();
         if factor != 1.0 {
             settings.zoom = SurfaceSettings::ZOOM.clamp(settings.zoom * factor);

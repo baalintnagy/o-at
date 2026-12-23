@@ -12,6 +12,7 @@ use vst3_sys::VST3;
 
 use super::inner::{Task, WrapperInner};
 use super::util::{ObjectPtr, VstPtr};
+use crate::editor::{constrain_physical_size, set_physical_size};
 use crate::plugin::vst3::Vst3Plugin;
 use crate::prelude::{Editor, ParentWindowHandle};
 
@@ -376,7 +377,6 @@ impl<P: Vst3Plugin> IPlugView for WrapperView<P> {
     unsafe fn on_size(&self, new_size: *mut ViewRect) -> tresult {
         check_null_ptr!(new_size);
 
-        // TODO: Implement Host->Plugin resizing
         let (unscaled_width, unscaled_height) = self.editor.lock().size();
         let scaling_factor = self.scaling_factor.load(Ordering::Relaxed);
         let (editor_width, editor_height) = (
@@ -386,7 +386,14 @@ impl<P: Vst3Plugin> IPlugView for WrapperView<P> {
 
         let width = (*new_size).right - (*new_size).left;
         let height = (*new_size).bottom - (*new_size).top;
-        if width == editor_width && height == editor_height {
+        // O-AT patch: resizable editors follow the host
+        if (width == editor_width && height == editor_height)
+            || set_physical_size(
+                &**self.editor.lock(),
+                (width.max(0) as u32, height.max(0) as u32),
+                scaling_factor,
+            )
+        {
             kResultOk
         } else {
             kResultFalse
@@ -425,15 +432,32 @@ impl<P: Vst3Plugin> IPlugView for WrapperView<P> {
     }
 
     unsafe fn can_resize(&self) -> tresult {
-        // TODO: Implement Host->Plugin resizing
-        kResultFalse
+        // O-AT patch: the editor decides
+        if self.editor.lock().can_resize() {
+            kResultOk
+        } else {
+            kResultFalse
+        }
     }
 
     unsafe fn check_size_constraint(&self, rect: *mut ViewRect) -> tresult {
         check_null_ptr!(rect);
 
-        // TODO: Implement Host->Plugin resizing
-        if (*rect).right - (*rect).left > 0 && (*rect).bottom - (*rect).top > 0 {
+        let rect = &mut *rect;
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        if width > 0 && height > 0 {
+            // O-AT patch: resizable editors limit the size
+            let editor = self.editor.lock();
+            if editor.can_resize() {
+                let (width, height) = constrain_physical_size(
+                    &**editor,
+                    (width as u32, height as u32),
+                    self.scaling_factor.load(Ordering::Relaxed),
+                );
+                rect.right = rect.left + width as i32;
+                rect.bottom = rect.top + height as i32;
+            }
+
             kResultOk
         } else {
             kResultFalse

@@ -79,8 +79,9 @@ normalization does to the track, and 3D spectrum and stereo views; SPECTRAL over
 waveform on the sonogram. OVERVIEW
 shows the views you switch on: drag a view's title to move it and the gaps between views
 to resize them. Click the button at the right of a view's header, or right-click the diagram, for its SETTINGS and COLORS; THEME colors the controls. Drag the window's lower
-right corner to resize it, or click FULL SCREEN (F11) to take it full screen; RESTORE or
-Esc brings it back.
+right corner, or its frame where the host allows it, to resize it, or click FULL SCREEN
+(F11) to take it full screen; RESTORE or Esc brings it back. In a narrow window some
+buttons are under MENU.
 
 SOURCES adds buses from O-AUD-TX next to the input, each in its own color, with its
 loudness in the panel. Every view picks its signals under SIGNALS at the top of its
